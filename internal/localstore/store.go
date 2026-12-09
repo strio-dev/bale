@@ -557,11 +557,20 @@ func (s *Session) Remove(ctx context.Context, references []string) error {
 		return fmt.Errorf("at least one local reference is required")
 	}
 	return s.metadata(ctx, func(current *index) error {
-		for _, reference := range references {
+		selected := make([]struct {
+			id   digest.Digest
+			name string
+		}, len(references))
+		// Resolve the entire batch before removals can change selector meaning.
+		for i, reference := range references {
 			id, name, err := resolve(current, reference)
 			if err != nil {
 				return err
 			}
+			selected[i].id, selected[i].name = id, name
+		}
+		for _, selection := range selected {
+			id, name := selection.id, selection.name
 			if name == "" {
 				delete(current.roots, id)
 				for alias, target := range current.names {

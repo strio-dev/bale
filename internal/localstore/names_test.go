@@ -56,7 +56,7 @@ func TestExactHexNamesTakePrecedenceOverShortIDs(t *testing.T) {
 			if err != nil || record.Descriptor.Digest != byName.Descriptor.Digest {
 				t.Fatalf("exact name %q did not win: %s %v", reference, record.Descriptor.Digest, err)
 			}
-			if err := session.Remove(t.Context(), []string{reference}); err != nil {
+			if err := session.Remove(t.Context(), []string{reference, reference}); err != nil {
 				return err
 			}
 		}
@@ -110,8 +110,10 @@ func TestAmbiguousShortIDsLeaveRemovalBatchUnchanged(t *testing.T) {
 			if err := session.Tag(t.Context(), reference, []string{"ambiguous"}); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 				t.Fatalf("ambiguous tag %q: %v", reference, err)
 			}
-			if err := session.Remove(t.Context(), []string{"keep", reference}); err == nil || !strings.Contains(err.Error(), "ambiguous") {
-				t.Fatalf("ambiguous removal %q: %v", reference, err)
+			for _, references := range [][]string{{"keep", reference}, {first.String(), reference}} {
+				if err := session.Remove(t.Context(), references); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+					t.Fatalf("ambiguous removal %q: %v", references, err)
+				}
 			}
 			current, err := session.readIndex()
 			if err != nil {

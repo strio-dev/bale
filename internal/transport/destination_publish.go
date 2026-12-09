@@ -158,11 +158,15 @@ func planDestinationAttachments(ctx context.Context, store content.ReadOnlyStora
 	return result, nil
 }
 
-func confirmDestinationMappings(record destination.Record, confirmed Relocations) error {
-	mappings := map[string]string{}
+func confirmedDestinationMappings(confirmed Relocations) map[string]string {
+	mappings := make(map[string]string, len(confirmed))
 	for _, r := range confirmed {
 		mappings[r.Source.Repository+"@"+r.Source.Digest.String()] = r.Destination.Repository + "@" + r.Destination.Digest.String()
 	}
+	return mappings
+}
+
+func confirmDestinationMappings(record destination.Record, mappings map[string]string) error {
 	if mappings[record.Source] != record.Destination {
 		return fmt.Errorf("%w: destination subject mapping is unconfirmed", ErrIntegrity)
 	}

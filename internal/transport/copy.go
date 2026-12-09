@@ -10,6 +10,7 @@ import (
 	digest "github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/strio-dev/bale/internal/bundle"
+	"github.com/strio-dev/bale/internal/upload"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
@@ -93,19 +94,19 @@ func copyGraph(ctx context.Context, src content.Fetcher, dst content.Storage, ro
 					return err
 				}
 				if ref.Registry == destinationRef.Registry && ref.Repository != destinationRef.Repository {
-					var upload *uploadReader
+					var reader *upload.Reader
 					err = mounter.Mount(ctx, d, ref.Repository, func() (io.ReadCloser, error) {
 						var fetchErr error
-						upload, fetchErr = openUploadReader(ctx, d, fetch)
+						reader, fetchErr = upload.Open(ctx, d, fetch)
 						if fetchErr != nil {
 							return nil, fetchErr
 						}
 						// ORAS closes this callback reader before Mount returns. The
 						// source must remain open for post-upload verification.
-						return io.NopCloser(upload), nil
+						return io.NopCloser(reader), nil
 					})
-					if upload != nil {
-						if err := upload.finish(ctx, err, false); err != nil {
+					if reader != nil {
+						if err := reader.Finish(ctx, err, false); err != nil {
 							return err
 						}
 						stats.BlobBytesUploaded += d.Size
@@ -124,13 +125,13 @@ func copyGraph(ctx context.Context, src content.Fetcher, dst content.Storage, ro
 				}
 			}
 		}
-		upload, err := openUploadReader(ctx, d, fetch)
+		reader, err := upload.Open(ctx, d, fetch)
 		if err != nil {
 			return err
 		}
-		pushErr := destination.Push(ctx, d, upload)
+		pushErr := destination.Push(ctx, d, reader)
 		alreadyExists := errors.Is(pushErr, errdef.ErrAlreadyExists)
-		if err := upload.finish(ctx, pushErr, alreadyExists); err != nil {
+		if err := reader.Finish(ctx, pushErr, alreadyExists); err != nil {
 			return err
 		}
 		if alreadyExists {

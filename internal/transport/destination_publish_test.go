@@ -9,6 +9,7 @@ import (
 	"github.com/strio-dev/bale/internal/bundle"
 	"github.com/strio-dev/bale/internal/config"
 	"github.com/strio-dev/bale/internal/dependency"
+	"github.com/strio-dev/bale/internal/destination"
 )
 
 func TestDestinationPlanningPreservesScopesContextsAndDirectEdges(t *testing.T) {
@@ -59,7 +60,7 @@ func TestDestinationPlanningPreservesScopesContextsAndDirectEdges(t *testing.T) 
 				t.Fatal("lost outcomes")
 			}
 		}
-		if err := confirmDestinationMappings(attachment.Record, plan.Relocations); err != nil {
+		if err := confirmDestinationMappings(attachment.Record, confirmedDestinationMappings(plan.Relocations)); err != nil {
 			t.Fatal(err)
 		}
 		if err := confirmDestinationMappings(attachment.Record, nil); !errors.Is(err, ErrIntegrity) {
@@ -78,5 +79,23 @@ func TestDestinationPlanningPreservesScopesContextsAndDirectEdges(t *testing.T) 
 	attachments[0].Descriptor.Digest = digest.FromString("tampered")
 	if _, err := prepareDestinations(ctx, r.store, attachments); !errors.Is(err, ErrIntegrity) {
 		t.Fatalf("accepted changed prepared attachment: %v", err)
+	}
+}
+
+func TestDestinationConfirmationRequiresSubjectAndDependencies(t *testing.T) {
+	source := ArtifactID{Repository: "source.example/app", Digest: digest.FromString("app")}
+	target := ArtifactID{Repository: "target.example/app", Digest: source.Digest}
+	dep := ArtifactID{Repository: "source.example/dep", Digest: digest.FromString("dep")}
+	movedDep := ArtifactID{Repository: "target.example/dep", Digest: dep.Digest}
+	key := func(id ArtifactID) string { return id.Repository + "@" + id.Digest.String() }
+	record := destination.Record{Source: key(source), Destination: key(target), Resolutions: []destination.Resolution{{Dependencies: []destination.Dependency{{Source: key(dep), Destination: key(movedDep)}}}}}
+	moves := Relocations{{Source: source, Destination: target}, {Source: dep, Destination: movedDep}}
+	for _, confirmed := range []Relocations{nil, moves[:1], moves[1:]} {
+		if err := confirmDestinationMappings(record, confirmedDestinationMappings(confirmed)); !errors.Is(err, ErrIntegrity) {
+			t.Fatalf("accepted incomplete mappings: %v", err)
+		}
+	}
+	if err := confirmDestinationMappings(record, confirmedDestinationMappings(moves)); err != nil {
+		t.Fatal(err)
 	}
 }

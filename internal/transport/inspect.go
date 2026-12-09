@@ -48,6 +48,16 @@ func (s *Service) InspectLayout(ctx context.Context, path string) (InspectResult
 	return s.inspectLayout(ctx, path, bundle.LoadSnapshotGraph)
 }
 
+// OpenInspectedLayout transfers ownership of the same layout store used for
+// inspection to the caller. The caller must close it after all subsequent reads.
+func (s *Service) OpenInspectedLayout(ctx context.Context, path string) (InspectResult, *LayoutStorage, error) {
+	layout, result, err := s.openInspectedLayout(ctx, path, bundle.LoadSnapshotGraph)
+	if err != nil {
+		return InspectResult{}, nil, err
+	}
+	return result, &LayoutStorage{layout: layout}, nil
+}
+
 func (s *Service) inspectLayout(ctx context.Context, path string, load func(context.Context, content.ReadOnlyStorage, v1.Descriptor) (bundle.Snapshot, error)) (InspectResult, error) {
 	layout, result, err := s.openInspectedLayout(ctx, path, load)
 	if err != nil {

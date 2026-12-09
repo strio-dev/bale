@@ -14,6 +14,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/strio-dev/bale/internal/upload"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
@@ -163,7 +164,11 @@ func Pack(ctx context.Context, store content.Storage, packagePath string) (v1.De
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	defer func() { _ = file.Close() }()
+	defer func() {
+		if file != nil {
+			_ = file.Close()
+		}
+	}()
 	info, err := file.Stat()
 	if err != nil {
 		return v1.Descriptor{}, err
@@ -180,18 +185,18 @@ func Pack(ctx context.Context, store content.Storage, packagePath string) (v1.De
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return v1.Descriptor{}, err
 	}
-	verified := content.NewVerifyReader(contextReader{ctx, file}, blob)
-	pushErr := store.Push(ctx, blob, verified)
-	if pushErr != nil && !errors.Is(pushErr, errdef.ErrAlreadyExists) {
-		return v1.Descriptor{}, pushErr
-	}
-	// Stores may skip existing blobs without reading. Verify the remaining source
-	// as well, detecting mutation between validation/hashing and publication.
-	if _, err := io.Copy(io.Discard, verified); err != nil {
+	reader, err := upload.Open(ctx, blob, func(fetchCtx context.Context) (io.ReadCloser, error) {
+		return readCloser{Reader: contextReader{fetchCtx, file}, Closer: file}, nil
+	})
+	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	if err := verified.Verify(); err != nil {
-		return v1.Descriptor{}, fmt.Errorf("plugin package changed while packing: %w", err)
+	file = nil // The upload reader now owns closure.
+	pushErr := store.Push(ctx, blob, reader)
+	// Pack accepts idempotent destinations that return success without reading
+	// the existing layer. Reclaim ownership and verify the entire source either way.
+	if err := reader.Finish(ctx, pushErr, pushErr == nil || errors.Is(pushErr, errdef.ErrAlreadyExists)); err != nil {
+		return v1.Descriptor{}, fmt.Errorf("plugin package upload: %w", err)
 	}
 	return oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, ArtifactType, oras.PackManifestOptions{
 		Layers:              []v1.Descriptor{blob},
@@ -266,4 +271,10 @@ func (r contextReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.reader.Read(p)
+}
+
+// readCloser keeps cancellation-aware reads and source closure on the same upload owner.
+type readCloser struct {
+	io.Reader
+	io.Closer
 }

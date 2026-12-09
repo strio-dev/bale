@@ -590,9 +590,12 @@ func (s *Service) push(ctx context.Context, plan DeliveryPlan, pinnedRoot bool, 
 	}
 	// Publish destination metadata only after every ordinary target and the
 	// completion graph have been verified. Confirmed progress remains on errors.
-	for _, attachment := range plan.Destinations {
-		if err := confirmDestinationMappings(attachment.Record, result.Relocations); err != nil {
-			return result, err
+	if len(plan.Destinations) > 0 {
+		confirmed := confirmedDestinationMappings(result.Relocations)
+		for _, attachment := range plan.Destinations {
+			if err := confirmDestinationMappings(attachment.Record, confirmed); err != nil {
+				return result, err
+			}
 		}
 	}
 	for _, attachment := range plan.Destinations {

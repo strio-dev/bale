@@ -25,7 +25,7 @@ The default store is `$XDG_DATA_HOME/bale`, or `~/.local/share/bale` when `XDG_D
 
 `-f` means `--file` for creation and authoring commands, and `--format` for inspection and comparison. Repeat `--plain-http` and `--map` when needed; duplicate single-value options are rejected.
 
-`ls` shows 12-character bundle IDs; `--no-trunc` prints complete digests and `-q/--quiet` prints only IDs. JSON and templates retain full digests. `dependencies ls` is an alias for `dependencies list`.
+`ls` shows bundle IDs starting at 12 digest characters, lengthening them or using complete digests when needed to select the listed root rather than a local name in the current store snapshot. `--no-trunc` prints complete digests and `-q/--quiet` prints only IDs. JSON and templates retain full digests. All `ls` output modes validate retained metadata and check local content presence; they do not hash every opaque payload. `dependencies ls` is an alias for `dependencies list`.
 
 Use `create -f -` or `dependencies attach -f -` to read YAML from stdin. Plugin requests also accept `--input -`, with the same 8 MiB limit as file input.
 
@@ -41,12 +41,15 @@ Use `create -f -` or `dependencies attach -f -` to read YAML from stdin. Plugin 
 | `dependencies generate` | Dependency declaration YAML. |
 | `delivery export` | Delivery YAML on stdout, or a new file selected with `-o FILE`. |
 
-Transfers write progress to stderr; `--quiet` suppresses it. Commands offering `--format` accept `json` or a Go template. Templates run once per item for inspection arrays and once against the result for other commands:
+Transfers write progress to stderr; `--quiet` suppresses it. Commands offering `--format` accept `json` or a Go template. Templates run once per item for inspection arrays and `ls`, and once against the result for other commands:
 
 ```sh
 bale inspect release:v1 -f '{{.Descriptor.Digest}}'
 bale inspect release:v1 --format json
+bale ls --format '{{.Descriptor.Digest}}'
 ```
+
+`ls --format` cannot be combined with `--quiet` or `--no-trunc`.
 
 `save` defaults to stdout and `load` to stdin; `-o/--output FILE` and `-i/--input FILE` select files, with `-` selecting the corresponding stream. Archive output to a terminal is refused. Saving to stdout emits only archive bytes; `--format` requires a named output file. `tag` and `rm` have no output-format option.
 

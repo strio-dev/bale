@@ -1,15 +1,19 @@
 package transport
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"strings"
 
+	digest "github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/content/oci"
+	"oras.land/oras-go/v2/errdef"
 )
 
 const maxLayoutHeaderBytes = 8 << 20
@@ -20,6 +24,47 @@ type openedLayout struct {
 	files layoutFiles
 	store content.ReadOnlyStorage
 }
+
+// LayoutStorage is the read-only content store of an inspected layout. It owns
+// the opened directory and must stay open while its content is in use.
+type LayoutStorage struct{ layout *openedLayout }
+
+func (s *LayoutStorage) Fetch(ctx context.Context, desc v1.Descriptor) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.layout.store.Fetch(ctx, desc)
+}
+
+func (s *LayoutStorage) Exists(ctx context.Context, desc v1.Descriptor) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return s.layout.store.Exists(ctx, desc)
+}
+
+// Resolve returns a blob descriptor by digest with its locally observed size.
+// It does not resolve tags, infer media types, or verify the blob's bytes.
+func (s *LayoutStorage) Resolve(ctx context.Context, reference string) (v1.Descriptor, error) {
+	if err := ctx.Err(); err != nil {
+		return v1.Descriptor{}, err
+	}
+	d := digest.Digest(reference)
+	if err := d.Validate(); err != nil {
+		return v1.Descriptor{}, errdef.ErrNotFound
+	}
+	info, err := fs.Stat(s.layout.files, "blobs/"+d.Algorithm().String()+"/"+d.Encoded())
+	if errors.Is(err, fs.ErrNotExist) {
+		return v1.Descriptor{}, errdef.ErrNotFound
+	}
+	if err != nil {
+		return v1.Descriptor{}, err
+	}
+	return v1.Descriptor{Digest: d, Size: info.Size(), MediaType: "application/octet-stream"}, nil
+}
+
+// Close releases the directory handle. Finish all content operations first.
+func (s *LayoutStorage) Close() error { return s.layout.files.root.Close() }
 
 func (l *openedLayout) Close() {
 	_ = l.files.root.Close()

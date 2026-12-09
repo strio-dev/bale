@@ -17,6 +17,7 @@ import (
 	"github.com/strio-dev/bale/internal/bundle"
 	"github.com/strio-dev/bale/internal/config"
 	"github.com/strio-dev/bale/internal/jsonutil"
+	"github.com/strio-dev/bale/internal/upload"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/content/oci"
 	"oras.land/oras-go/v2/errdef"
@@ -213,27 +214,15 @@ func (r captureRecorder) Fetch(ctx context.Context, d v1.Descriptor) (io.ReadClo
 func (r captureRecorder) Exists(ctx context.Context, d v1.Descriptor) (bool, error) {
 	return r.source.Exists(ctx, d)
 }
-func copyCaptureObject(ctx context.Context, src content.Fetcher, dst content.Storage, d v1.Descriptor) (retErr error) {
-	rc, err := src.Fetch(ctx, d)
+func copyCaptureObject(ctx context.Context, src content.Fetcher, dst content.Storage, d v1.Descriptor) error {
+	reader, err := upload.Open(ctx, d, func(fetchCtx context.Context) (io.ReadCloser, error) {
+		return src.Fetch(fetchCtx, d)
+	})
 	if err != nil {
 		return err
 	}
-	defer func() { retErr = errors.Join(retErr, rc.Close()) }()
-	verified := content.NewVerifyReader(rc, d)
-	if err := dst.Push(ctx, d, verified); err != nil {
-		if !errors.Is(err, errdef.ErrAlreadyExists) {
-			return err
-		}
-		// A concurrent writer can publish the object before Push consumes any
-		// source bytes. Finish reading before verifying the source descriptor.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if _, err := io.Copy(io.Discard, verified); err != nil {
-			return err
-		}
-	}
-	return errors.Join(verified.Verify(), ctx.Err())
+	pushErr := dst.Push(ctx, d, reader)
+	return reader.Finish(ctx, pushErr, errors.Is(pushErr, errdef.ErrAlreadyExists))
 }
 
 // captureMetadata reads the optional capture marker. Only an absent entry

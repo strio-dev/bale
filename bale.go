@@ -74,6 +74,7 @@ type (
 	AttachResult                 = transport.AttachResult
 	ListReferrersOptions         = transport.ListReferrersOptions
 	InspectResult                = transport.InspectResult
+	LayoutStorage                = transport.LayoutStorage
 	DiffResult                   = transport.DiffResult
 	ArtifactChange               = transport.ArtifactChange
 	ResolutionChange             = transport.ResolutionChange
@@ -424,6 +425,14 @@ func (c *Client) Inspect(ctx context.Context, reference string) (InspectResult, 
 // MetadataOnly; complete layouts additionally verify every payload.
 func (c *Client) InspectLayout(ctx context.Context, layoutPath string) (InspectResult, error) {
 	return c.service.InspectLayout(ctx, layoutPath)
+}
+
+// OpenInspectedLayout inspects a layout and returns the same read-only store for
+// subsequent pinned reads. As with InspectLayout, marked metadata captures need
+// not contain opaque payloads. The caller owns the store and must close it once
+// all reads have finished; it is not an immutable filesystem snapshot.
+func (c *Client) OpenInspectedLayout(ctx context.Context, layoutPath string) (InspectResult, *LayoutStorage, error) {
+	return c.service.OpenInspectedLayout(ctx, layoutPath)
 }
 
 // InspectRoot verifies a pinned bundle in a caller-owned content store, without

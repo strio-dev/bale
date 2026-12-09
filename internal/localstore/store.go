@@ -356,6 +356,10 @@ func (s *Session) state(d digest.Digest) (*transport.CaptureState, error) {
 	return &state, nil
 }
 func (s *Session) record(ctx context.Context, current *index, d digest.Digest) (Record, error) {
+	return s.recordWithNames(ctx, current, d, nil)
+}
+
+func (s *Session) recordWithNames(ctx context.Context, current *index, d digest.Digest, aliases map[digest.Digest][]string) (Record, error) {
 	root, ok := current.roots[d]
 	if !ok {
 		return Record{}, &transport.Error{Op: "resolve local bundle", Kind: transport.ErrNotFound, Cause: fmt.Errorf("%w: %s", errdef.ErrNotFound, d)}
@@ -387,13 +391,16 @@ func (s *Session) record(ctx context.Context, current *index, d digest.Digest) (
 	if missing && state == nil {
 		return Record{}, fmt.Errorf("retained complete bundle %s has missing content", d)
 	}
-	names := []string{}
-	for name, id := range current.names {
-		if id == d {
-			names = append(names, name)
+	names := aliases[d]
+	if aliases == nil {
+		names = []string{}
+		for name, id := range current.names {
+			if id == d {
+				names = append(names, name)
+			}
 		}
+		sort.Strings(names)
 	}
-	sort.Strings(names)
 	return Record{Entry: Entry{Descriptor: root, Names: names, MetadataOnly: missing}, Capture: state}, nil
 }
 func resolve(current *index, value string) (id digest.Digest, name string, err error) {
@@ -446,13 +453,23 @@ func (s *Session) Resolve(ctx context.Context, value string) (result Record, ret
 func (s *Session) List(ctx context.Context) (result []Entry, retErr error) {
 	result = []Entry{}
 	retErr = s.metadata(ctx, func(current *index) error {
+		aliases := make(map[digest.Digest][]string, len(current.roots))
+		for id := range current.roots {
+			aliases[id] = []string{}
+		}
+		for name, id := range current.names {
+			aliases[id] = append(aliases[id], name)
+		}
+		for _, names := range aliases {
+			sort.Strings(names)
+		}
 		ids := make([]string, 0, len(current.roots))
 		for id := range current.roots {
 			ids = append(ids, id.String())
 		}
 		sort.Strings(ids)
 		for _, id := range ids {
-			r, err := s.record(ctx, current, digest.Digest(id))
+			r, err := s.recordWithNames(ctx, current, digest.Digest(id), aliases)
 			if err != nil {
 				return err
 			}

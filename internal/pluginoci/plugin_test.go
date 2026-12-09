@@ -21,6 +21,7 @@ import (
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/content/memory"
+	"oras.land/oras-go/v2/errdef"
 )
 
 func packed(t *testing.T) (*memory.Store, v1.Descriptor, []byte) {
@@ -118,6 +119,37 @@ func TestPackOpenPreservesArchive(t *testing.T) {
 	}
 	if err := extracted.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Idempotent content stores can acknowledge an existing object without
+// consuming its body, even when returning nil rather than ErrAlreadyExists.
+type idempotentStorage struct{ *memory.Store }
+
+func (s idempotentStorage) Push(ctx context.Context, desc v1.Descriptor, body io.Reader) error {
+	exists, err := s.Exists(ctx, desc)
+	if err != nil || exists {
+		return err
+	}
+	return s.Store.Push(ctx, desc, body)
+}
+
+func TestPackRepeatedIntoIdempotentStorage(t *testing.T) {
+	store := idempotentStorage{memory.New()}
+	raw := wasmtest.Package(wasmtest.Command("{}", 0))
+	path := packageFile(t, raw)
+	first, err := Pack(t.Context(), store, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Pack(t.Context(), store, path)
+	if err != nil || !content.Equal(first, second) {
+		t.Fatalf("repeated pack: %+v, %v", second, err)
+	}
+	m := manifest(t, store, second)
+	got, err := content.FetchAll(t.Context(), store, m.Layers[0])
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("archive changed: %v", err)
 	}
 }
 
@@ -714,5 +746,48 @@ func TestArchivePreservesPostStreamError(t *testing.T) {
 		if _, err := readArchive(context.Background(), reader, io.Discard); !errors.Is(err, cause) {
 			t.Fatalf("lost post-stream error %v: %v", cause, err)
 		}
+	}
+}
+
+type packContractStore struct {
+	content.Storage
+	mode   string
+	cancel context.CancelFunc
+	layer  io.Reader
+}
+
+func (s *packContractStore) Push(ctx context.Context, desc v1.Descriptor, body io.Reader) error {
+	if desc.MediaType == v1.MediaTypeImageLayerGzip {
+		s.layer = body
+		switch s.mode {
+		case "already exists":
+			return errdef.ErrAlreadyExists
+		case "canceled":
+			s.cancel()
+			return context.Canceled
+		}
+	}
+	return s.Storage.Push(ctx, desc, body)
+}
+
+func TestPackUploadContract(t *testing.T) {
+	for _, mode := range []string{"completed", "already exists", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			store := &packContractStore{Storage: memory.New(), mode: mode, cancel: cancel}
+			_, err := Pack(ctx, store, packageFile(t, wasmtest.Package(wasmtest.Command("{}", 0))))
+			if mode == "canceled" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want canceled", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			var extra [1]byte
+			if n, err := store.layer.Read(extra[:]); n != 0 || err != io.EOF {
+				t.Fatalf("finished upload read = %d, %v; want 0, EOF", n, err)
+			}
+		})
 	}
 }

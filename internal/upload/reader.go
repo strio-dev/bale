@@ -1,4 +1,4 @@
-package transport
+package upload
 
 import (
 	"context"
@@ -11,9 +11,9 @@ import (
 	"oras.land/oras-go/v2/content"
 )
 
-// uploadReader hands the source back from an uploader that may keep reading
+// Reader hands the source back from an uploader that may keep reading
 // after Push returns. Only its owner verifies and closes the source.
-type uploadReader struct {
+type Reader struct {
 	mu       sync.Mutex
 	stopped  atomic.Bool
 	read     atomic.Int64
@@ -23,14 +23,15 @@ type uploadReader struct {
 	cancel   context.CancelFunc
 }
 
-func openUploadReader(ctx context.Context, d v1.Descriptor, fetch func(context.Context) (io.ReadCloser, error)) (*uploadReader, error) {
+// Open fetches a source whose verification and closure remain owned by the caller.
+func Open(ctx context.Context, d v1.Descriptor, fetch func(context.Context) (io.ReadCloser, error)) (*Reader, error) {
 	fetchCtx, cancel := context.WithCancel(ctx)
 	source, err := fetch(fetchCtx)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	return &uploadReader{
+	return &Reader{
 		size:     d.Size,
 		verified: content.NewVerifyReader(source, d),
 		source:   source,
@@ -38,7 +39,7 @@ func openUploadReader(ctx context.Context, d v1.Descriptor, fetch func(context.C
 	}, nil
 }
 
-func (r *uploadReader) Read(p []byte) (int, error) {
+func (r *Reader) Read(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopped.Load() {
@@ -49,7 +50,11 @@ func (r *uploadReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (r *uploadReader) finish(ctx context.Context, uploadErr error, alreadyExists bool) (retErr error) {
+// Finish seals reads, takes back ownership, verifies the upload, and closes the source.
+// drain permits verification of unread input after an accepted upload result.
+// Callers must only set it for success or a recognized skip (such as
+// ErrAlreadyExists); in that case uploadErr is not returned.
+func (r *Reader) Finish(ctx context.Context, uploadErr error, drain bool) (retErr error) {
 	// A returned HTTP response is not a request-writer completion signal.
 	// Seal future reads, then wait for the current Read before touching either
 	// the verifier or the source. Cancel an unfinished fetch to unblock its
@@ -66,10 +71,10 @@ func (r *uploadReader) finish(ctx context.Context, uploadErr error, alreadyExist
 		r.cancel()
 		retErr = errors.Join(retErr, r.source.Close())
 	}()
-	if uploadErr != nil {
-		if !alreadyExists {
-			return uploadErr
-		}
+	if uploadErr != nil && !drain {
+		return uploadErr
+	}
+	if drain {
 		// Another CAS writer may win without the destination reading our input.
 		// With ownership restored, consume and verify the remaining source.
 		if err := ctx.Err(); err != nil {

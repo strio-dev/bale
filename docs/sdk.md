@@ -62,6 +62,8 @@ return err
 
 `local.SaveTo(ctx, name, writer)` and `local.LoadFrom(ctx, reader, tags)` provide the same operations for streams. The client has matching `SaveTo` and `LoadFrom` methods for standalone layouts. Readers and writers remain caller-owned; failed writes can leave a partial archive. Import stages the stream once for verification before retaining its root.
 
+Save currently stages a complete deduplicated layout, including when the managed store already has every blob. Allow temporary space for the full reachable content plus layout metadata; stream saves stage in the system temporary directory, while file saves stage next to the output and also require space for the archive itself. Hydrating a metadata-only managed capture may additionally grow the shared store. Staging is cleaned up on return.
+
 | Operation | Managed store API |
 | --- | --- |
 | Capture metadata | `local.Create(ctx, recipe, options)` |
@@ -202,6 +204,19 @@ Referrer filters apply after validating envelopes and subjects. Without an expli
 Managed methods resolve local IDs or names. Registry variants pin each reference once; identical operands share a read in comparison and updates. Local metadata operations are offline. Root variants use pinned descriptors without closing or modifying caller-owned stores.
 
 `InspectLayout` recognizes marked metadata captures and returns `MetadataOnly: true` after verifying their local manifests and interpreted metadata, including nested bundles. It makes no source requests and does not prove missing payload availability or integrity. Complete layouts, registry inspection and caller-owned roots receive full graph verification, which can hash substantial payloads. Reports include `Descriptor`, `Metadata` and selected `Declarations`. Metadata retains recipes, roots, origins, referrers, dependency resolutions and plugin provenance. Inspect a nested bundle separately with its descriptor and the same store. Failure returns an empty report and typed error; integrity verification does not verify publisher signatures.
+
+When consuming a standalone layout after inspection, use `client.OpenInspectedLayout(ctx, path)` to obtain the report and the same read-only `LayoutStorage`. Close the store after all pinned reads finish. Construct `bale.Root{Descriptor: report.Descriptor, Store: layout}` for subsequent operations. `LayoutStorage.Resolve` accepts blob digests (not tags) and reports their observed local size; it does not verify bytes. The open store preserves the directory lifetime, not an immutable snapshot of its content. Reject `MetadataOnly` when a complete offline bundle is required.
+
+| Pinned caller-owned operation | API | Content requirement |
+| --- | --- | --- |
+| Inspect | `InspectRoot` / `InspectMetadataRoot` | Complete graph / interpreted metadata only |
+| Export paths | `ExportDeliveryRoot` / `ExportDeliveryMetadataRoot` | Complete graph / interpreted metadata only |
+| Compare or update paths | `DiffRoots` / `UpdateDeliveryRoots` | Interpreted metadata only |
+| Archive | `SaveRoot` / `SaveRootTo` | Complete graph available from the store |
+| Preview delivery | `PlanPushRoot(ctx, root, capture, reference, destination, options)` | Complete graph with `nil` capture, or validated pinned capture state |
+| Execute delivery | `PushRoot(ctx, root, capture, plan)` | Same pinned root and capture state as planning |
+
+Root-bound delivery plans must be executed with `PushRoot`, not `Push`. Keep the caller-owned store open across planning and execution. Metadata-only root inspection and export do not establish opaque payload availability.
 
 ## Compare bundles
 

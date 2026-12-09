@@ -49,7 +49,11 @@ func (s overlayStorage) Fetch(ctx context.Context, d v1.Descriptor) (io.ReadClos
 	if blobs, ok := registryBlobs(s.source); ok && !bundle.IsEnvelope(d.MediaType) {
 		return blobs.Fetch(ctx, d)
 	}
-	return s.source.Fetch(ctx, d)
+	rc, err := s.source.Fetch(ctx, d)
+	if blobs, ok := registryBlobs(s.source); ok && errors.Is(err, errdef.ErrNotFound) {
+		return blobs.Fetch(ctx, d)
+	}
+	return rc, err
 }
 func (s overlayStorage) Exists(ctx context.Context, d v1.Descriptor) (bool, error) {
 	if ok, err := s.local.Exists(ctx, d); err != nil || ok {
@@ -63,7 +67,7 @@ func (s overlayStorage) Exists(ctx context.Context, d v1.Descriptor) (bool, erro
 
 // Keep normal registry payload capture lazy even when generated metadata uses
 // an overlay. Only locally generated blobs and caller stores need local reads.
-func captureBlobExists(ctx context.Context, store content.ReadOnlyStorage, d v1.Descriptor) (bool, int64, error) {
+func captureBlobExists(ctx context.Context, store content.ReadOnlyStorage, d v1.Descriptor) (exists bool, downloaded int64, retErr error) {
 	if overlay, ok := store.(overlayStorage); ok {
 		exists, err := overlay.local.Exists(ctx, d)
 		if err != nil || exists {
@@ -75,11 +79,28 @@ func captureBlobExists(ctx context.Context, store content.ReadOnlyStorage, d v1.
 		exists, err := remoteBlobExists(ctx, store, d)
 		return exists, 0, err
 	}
-	raw, err := content.FetchAll(ctx, store, d)
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	if d.Size < 0 {
+		return false, 0, content.ErrInvalidDescriptorSize
+	}
+	rc, err := store.Fetch(ctx, d)
 	if err != nil {
 		return false, 0, err
 	}
-	return true, int64(len(raw)), nil
+	defer func() { retErr = errors.Join(retErr, rc.Close()) }()
+	// Planning verifies caller-owned payloads without retaining bytes that
+	// execution will fetch again. The context wrapper also checks between reads.
+	reader := &archiveContextReader{ctx: ctx, r: rc}
+	verified := content.NewVerifyReader(reader, d)
+	if _, err := io.Copy(io.Discard, verified); err != nil {
+		return false, 0, err
+	}
+	if err := errors.Join(verified.Verify(), ctx.Err()); err != nil {
+		return false, 0, err
+	}
+	return true, d.Size, nil
 }
 
 func (g *graph) pluginInput(ctx context.Context, root bundle.Root, plugin *config.Plugin) (json.RawMessage, error) {

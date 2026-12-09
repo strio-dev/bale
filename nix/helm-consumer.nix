@@ -52,7 +52,7 @@ in
   };
   overrideModAttrs = _: _: { src = testSource; };
   modRoot = "plugins/helm-relocate";
-  vendorHash = "sha256-jiHrZJ9lVXGnjPGVMC3EYlqL6bZ/dlfzf7zDiLiEg+s=";
+  vendorHash = "sha256-1QWXLXyyN+elf2OjQtwZi4Xi9PYXlGrOumPucx7TESU=";
   subPackages =
     if consumer == "helm" then
       [

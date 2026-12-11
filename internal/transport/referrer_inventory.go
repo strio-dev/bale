@@ -15,38 +15,6 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 )
 
-// inventoryClient validates raw inventory responses before ORAS decodes them.
-// Only marked enumeration requests use it; actual referrer fetches keep their
-// original context because their manifest responses are not inventory indexes.
-type inventoryClient struct {
-	remote.Client
-	subject  v1.Descriptor
-	maxBytes int64
-	budget   *destinationInspectionBudget
-}
-
-func (c inventoryClient) Do(request *http.Request) (*http.Response, error) {
-	response, err := c.Client.Do(request)
-	if err != nil {
-		return response, err
-	}
-	if request.Method != http.MethodGet || response.StatusCode != http.StatusOK {
-		return response, nil
-	}
-	fallback := "/manifests/" + strings.Replace(c.subject.Digest.String(), ":", "-", 1)
-	raw, validationErr := validateInventoryPage(ReferrerPage{
-		MediaType: response.Header.Get("Content-Type"),
-		Digest:    digest.Digest(response.Header.Get("Docker-Content-Digest")),
-		Size:      response.ContentLength,
-		Content:   response.Body,
-	}, c.subject, c.maxBytes, c.budget, strings.HasSuffix(request.URL.Path, fallback))
-	if err := errors.Join(validationErr, response.Body.Close()); err != nil {
-		return nil, err
-	}
-	response.Body = io.NopCloser(bytes.NewReader(raw))
-	return response, nil
-}
-
 // validateInventoryPage is shared by HTTP-backed ORAS responses and opaque
 // caller-owned backends. Validate and bound raw bytes before retaining entries.
 func validateInventoryPage(page ReferrerPage, subject v1.Descriptor, maxBytes int64, budget *destinationInspectionBudget, fallback bool) ([]byte, error) {
@@ -156,21 +124,45 @@ func inventoryByteLimit(configured int64) int64 {
 // The marker is private to a single enumeration call. Actual envelope requests
 // never carry it, so OCI indexes with subjects remain ordinary artifact reads.
 type inventoryValidationKey struct{}
-type inventoryValidationOptions struct {
-	subject  v1.Descriptor
-	maxBytes int64
+type inventoryValidation struct {
+	subject    v1.Descriptor
+	maxBytes   int64
+	nativePage bool
 }
 
+// inventoryValidationClient validates marked inventory responses before ORAS
+// decodes them or decides whether to fall back to the tag schema.
 type inventoryValidationClient struct{ remote.Client }
 
 func (c inventoryValidationClient) Do(request *http.Request) (*http.Response, error) {
-	if options, ok := request.Context().Value(inventoryValidationKey{}).(inventoryValidationOptions); ok {
-		return (inventoryClient{Client: c.Client, subject: options.subject, maxBytes: options.maxBytes, budget: inspectionBudget(request)}).Do(request)
+	response, err := c.Client.Do(request)
+	validation, _ := request.Context().Value(inventoryValidationKey{}).(*inventoryValidation)
+	if err != nil || validation == nil || request.Method != http.MethodGet {
+		return response, err
 	}
-	return c.Client.Do(request)
-}
-
-func inspectionBudget(request *http.Request) *destinationInspectionBudget {
+	if validation.nativePage && response.StatusCode == http.StatusNotFound {
+		// ORAS can interpret a 404 on any page as lack of API support.
+		// Once native enumeration has started, a tag cannot complete it.
+		err := fmt.Errorf("%w: native referrer continuation returned HTTP %d", ErrIntegrity, response.StatusCode)
+		return nil, errors.Join(err, response.Body.Close())
+	}
+	if response.StatusCode != http.StatusOK {
+		return response, nil
+	}
+	fallbackPath := "/manifests/" + strings.Replace(validation.subject.Digest.String(), ":", "-", 1)
+	fallback := strings.HasSuffix(request.URL.Path, fallbackPath)
 	budget, _ := request.Context().Value(destinationInspectionBudgetKey{}).(*destinationInspectionBudget)
-	return budget
+	raw, validationErr := validateInventoryPage(ReferrerPage{
+		MediaType: response.Header.Get("Content-Type"),
+		Digest:    digest.Digest(response.Header.Get("Docker-Content-Digest")),
+		Size:      response.ContentLength,
+		Content:   response.Body,
+	}, validation.subject, validation.maxBytes, budget, fallback)
+	if err := errors.Join(validationErr, response.Body.Close()); err != nil {
+		return nil, err
+	}
+	// Count empty pages too. ORAS only calls back for nonempty pages.
+	validation.nativePage = validation.nativePage || !fallback
+	response.Body = io.NopCloser(bytes.NewReader(raw))
+	return response, nil
 }

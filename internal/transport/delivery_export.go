@@ -87,10 +87,17 @@ func deliveryFromVerified(ctx context.Context, store content.ReadOnlyStorage, ro
 	return file, nil
 }
 
-// deliveryFromCapture uses the source descriptors already verified by capture.
-// Only interpreted Bale metadata is fetched; application payloads stay streamed
-// sources and mutable tags are never resolved again.
 func deliveryFromCapture(ctx context.Context, g *graph, snapshot bundle.Snapshot) (deliveryfile.File, error) {
+	metadata, err := collectCapturedBundleMetadata(ctx, g, snapshot)
+	if err != nil {
+		return deliveryfile.File{}, err
+	}
+	return defaultDelivery(snapshot.Descriptor, metadata)
+}
+
+// collectCapturedBundleMetadata validates each nested bundle within its own
+// graph, reusing the verified source inventory without reading opaque payloads.
+func collectCapturedBundleMetadata(ctx context.Context, g *graph, snapshot bundle.Snapshot) ([]bundle.Metadata, error) {
 	store := captureDeliveryStore{g}
 	load := func(ctx context.Context, source content.ReadOnlyStorage, descriptor v1.Descriptor) (bundle.Snapshot, error) {
 		if descriptor.Digest == snapshot.Descriptor.Digest {
@@ -98,11 +105,7 @@ func deliveryFromCapture(ctx context.Context, g *graph, snapshot bundle.Snapshot
 		}
 		return bundle.LoadSnapshotFromGraph(ctx, source, descriptor, g.nodes)
 	}
-	metadata, err := collectBundleMetadata(ctx, store, snapshot.Descriptor, load)
-	if err != nil {
-		return deliveryfile.File{}, err
-	}
-	return defaultDelivery(snapshot.Descriptor, metadata)
+	return collectBundleMetadata(ctx, store, snapshot.Descriptor, load)
 }
 
 type captureDeliveryStore struct{ *graph }

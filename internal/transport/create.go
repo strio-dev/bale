@@ -25,8 +25,12 @@ func (s *Service) Create(ctx context.Context, recipe config.Recipe, storageRef s
 	}
 	result = CreateResult{Descriptor: snapshot.Descriptor, Metadata: snapshot.Metadata, DryRun: opts.DryRun, Stats: g.stats}
 	defer func() { result.Stats.BlobBytesDownloaded = g.stats.BlobBytesDownloaded }()
+	metadata, err := collectCapturedBundleMetadata(ctx, g, snapshot)
+	if err != nil {
+		return result, err
+	}
 	if opts.ExportDelivery {
-		file, err := deliveryFromCapture(ctx, g, snapshot)
+		file, err := defaultDelivery(snapshot.Descriptor, metadata)
 		if err != nil {
 			return result, err
 		}

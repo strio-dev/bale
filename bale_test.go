@@ -1,7 +1,9 @@
 package bale_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,8 +14,11 @@ import (
 	"testing"
 
 	digest "github.com/opencontainers/go-digest"
+	specs "github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/strio-dev/bale"
+	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/content/oci"
 	"oras.land/oras-go/v2/registry/remote/auth"
 )
 
@@ -94,6 +99,151 @@ func TestAuthenticatedClientRoutesRequestsAndValidatesInventory(t *testing.T) {
 			}
 			if manifests != 1 || inventories != 1 {
 				t.Fatalf("Do calls: manifests=%d inventories=%d, want one of each", manifests, inventories)
+			}
+		})
+	}
+}
+
+func TestReferrerPaginationRequiresCompleteNativeInventory(t *testing.T) {
+	const repository = "registry.example/bale"
+	const emptyIndex = `{"schemaVersion":2,"manifests":[]}`
+	subject := content.NewDescriptorFromBytes(v1.MediaTypeImageIndex, []byte(emptyIndex))
+	attachmentBody := fmt.Sprintf(`{"schemaVersion":2,"manifests":[],"subject":{"mediaType":%q,"digest":%q,"size":%d}}`, subject.MediaType, subject.Digest, subject.Size)
+	attachment := content.NewDescriptorFromBytes(v1.MediaTypeImageIndex, []byte(attachmentBody))
+	page := func(refs []v1.Descriptor) string {
+		t.Helper()
+		raw, err := json.Marshal(v1.Index{Versioned: specs.Versioned{SchemaVersion: 2}, Manifests: refs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	listed := page([]v1.Descriptor{attachment})
+	for _, tc := range []struct {
+		name, first, next string
+		wantErr           error
+		wantFallback      int
+	}{
+		{name: "complete native", first: emptyIndex, next: listed},
+		{name: "missing continuation", first: listed, wantErr: bale.ErrIntegrity},
+		{name: "missing continuation after empty page", first: emptyIndex, wantErr: bale.ErrIntegrity},
+		{name: "initial native miss allows fallback", wantFallback: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nativePath := "/v2/bale/referrers/" + subject.Digest.String()
+			fallbackPath := "/v2/bale/manifests/" + strings.Replace(subject.Digest.String(), ":", "-", 1)
+			var first, continuations, fallbacks int
+			doer := authenticatedDoFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host != "registry.example" || (req.Method != http.MethodGet && req.Method != http.MethodHead) {
+					return nil, fmt.Errorf("unexpected request %s %s", req.Method, req.URL)
+				}
+				var raw string
+				header := make(http.Header)
+				switch req.URL.Path {
+				case "/v2/bale/manifests/stable", "/v2/bale/manifests/" + subject.Digest.String():
+					raw = emptyIndex
+				case "/v2/bale/manifests/" + attachment.Digest.String():
+					raw = attachmentBody
+				case nativePath:
+					if req.URL.RawQuery == "page=2" {
+						continuations++
+						raw = tc.next
+					} else {
+						first++
+						raw = tc.first
+						header.Set("Link", `<?page=2>; rel="next"`)
+					}
+				case fallbackPath:
+					fallbacks++
+					if tc.wantFallback != 0 {
+						raw = listed
+					}
+				default:
+					return nil, fmt.Errorf("unexpected request %s %s", req.Method, req.URL)
+				}
+				status := http.StatusOK
+				if raw == "" {
+					status = http.StatusNotFound
+				}
+				header.Set("Content-Type", v1.MediaTypeImageIndex)
+				header.Set("Docker-Content-Digest", digest.FromString(raw).String())
+				body := raw
+				if req.Method == http.MethodHead {
+					body = ""
+				}
+				return &http.Response{StatusCode: status, Request: req, Header: header, ContentLength: int64(len(raw)), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			client, err := bale.NewClient(bale.ClientOptions{AuthenticatedClient: doer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs, err := client.ListReferrers(t.Context(), repository+":stable", bale.ListReferrersOptions{})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || len(refs) != 0 {
+					t.Fatalf("incomplete listing returned refs=%v err=%v", refs, err)
+				}
+			} else if err != nil || len(refs) != 1 || refs[0].Digest != attachment.Digest {
+				t.Fatalf("complete listing returned refs=%v err=%v", refs, err)
+			}
+			if first != 1 || continuations != 1-tc.wantFallback || fallbacks != tc.wantFallback {
+				t.Fatalf("requests: first=%d continuation=%d fallback=%d", first, continuations, fallbacks)
+			}
+			if tc.wantErr != nil {
+				first, continuations, fallbacks = 0, 0, 0
+				recipe := bale.Recipe{Include: []bale.Selection{{Ref: repository + ":stable", Referrers: bale.ReferrerPolicy{Include: "all"}}}}
+				result, err := client.Create(t.Context(), recipe, repository+":complete", bale.CreateOptions{DryRun: true})
+				if !errors.Is(err, tc.wantErr) || result.Published || result.Descriptor.Digest != "" || first != 1 || continuations != 1 || fallbacks != 0 {
+					t.Fatalf("incomplete capture returned result=%+v err=%v (requests: %d %d %d)", result, err, first, continuations, fallbacks)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanChecksRepeatedPayloadSizes(t *testing.T) {
+	ctx := t.Context()
+	store, err := oci.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(mediaType string, raw []byte) v1.Descriptor {
+		t.Helper()
+		d := content.NewDescriptorFromBytes(mediaType, raw)
+		if err := store.Push(ctx, d, bytes.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	config := put(v1.MediaTypeEmptyJSON, []byte("{}"))
+	layer := put("application/example.layer", []byte("local payload"))
+	repeated := layer
+	repeated.MediaType = "application/example.other-layer"
+	wrong := repeated
+	wrong.Size++
+	client, err := bale.NewClient(bale.ClientOptions{AuthenticatedClient: authenticatedDoFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("unexpected registry request %s %s", req.Method, req.URL)
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		layers  []v1.Descriptor
+		wantErr error
+	}{
+		{"matching sizes with distinct opaque media types", []v1.Descriptor{layer, repeated}, nil},
+		{"valid size first", []v1.Descriptor{layer, wrong}, bale.ErrIntegrity},
+		{"wrong size first", []v1.Descriptor{wrong, layer}, bale.ErrIntegrity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(v1.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: v1.MediaTypeImageManifest, Config: config, Layers: tc.layers})
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := bale.Root{Repository: "source.example/app", Descriptor: put(v1.MediaTypeImageManifest, raw), Store: store, Referrers: bale.ReferrerPolicy{Include: "none"}}
+			plan, err := client.Plan(ctx, bale.TransferRequest{Roots: []bale.Root{root}, Destination: "dest.example"})
+			if !errors.Is(err, tc.wantErr) || (plan == nil) != (tc.wantErr != nil) {
+				t.Fatalf("plan=%v err=%v (want %v)", plan, err, tc.wantErr)
 			}
 		})
 	}

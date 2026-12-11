@@ -182,12 +182,12 @@ func (g *graph) visit(ctx context.Context, repo string, d v1.Descriptor, discove
 	if isEnvelope && !bundle.IsEnvelope(d.MediaType) {
 		return fmt.Errorf("%w: unsupported envelope media type %q", ErrUnsupported, d.MediaType)
 	}
+	if prior, ok := g.nodes[d.Digest]; ok && prior.Size != d.Size {
+		return fmt.Errorf("%w: conflicting size for %s", ErrIntegrity, d.Digest)
+	}
 	key := repo + "@" + visitKey(d, isEnvelope)
 	if !g.visited[key] {
 		g.visited[key] = true
-		if prior, ok := g.nodes[d.Digest]; ok && prior.Size != d.Size {
-			return fmt.Errorf("%w: conflicting size for %s", ErrIntegrity, d.Digest)
-		}
 		if prior, ok := g.nodes[d.Digest]; !ok || isEnvelope || !bundle.IsEnvelope(prior.MediaType) {
 			g.nodes[d.Digest] = d
 		}

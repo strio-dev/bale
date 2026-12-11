@@ -96,6 +96,29 @@ func TestVerifyRemoteClosureRejectsWrongPayloadSize(t *testing.T) {
 	}
 }
 
+func TestCopyAndVerificationCheckRepeatedPayloadSizes(t *testing.T) {
+	registry := newOpaqueRegistry()
+	cfg := put(t, registry.blobs, v1.MediaTypeEmptyJSON, []byte("{}"))
+	layer := put(t, registry.blobs, "application/example.layer", []byte("local payload"))
+	wrong := layer
+	wrong.Size++
+	raw, err := json.Marshal(v1.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: v1.MediaTypeImageManifest,
+		Config: cfg, Layers: []v1.Descriptor{layer, wrong},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := put(t, registry, v1.MediaTypeImageManifest, raw)
+	repo := &registryRepository{backend: registry}
+	if err := copyGraph(ctx, repo, memory.New(), root, &Stats{}, nil); !errors.Is(err, ErrIntegrity) {
+		t.Errorf("copy accepted inconsistent sizes: %v", err)
+	}
+	if err := verifyRemoteClosure(ctx, repo, root); !errors.Is(err, ErrIntegrity) {
+		t.Errorf("destination verification accepted inconsistent sizes: %v", err)
+	}
+}
+
 func TestCopyValidatesSuccessfulMountDescriptor(t *testing.T) {
 	r := &readRegistry{store: &testStore{metadataStore: newMetadataStore(), descriptors: map[string]v1.Descriptor{}}, tags: map[string]v1.Descriptor{}, refs: map[string][]v1.Descriptor{}, headTags: map[string]int{}}
 	root := wrongSizeRoot(t, r)

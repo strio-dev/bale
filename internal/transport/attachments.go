@@ -172,10 +172,13 @@ func listPinnedReferrers(ctx context.Context, repo *registryRepository, subject 
 	// Keep the repository's learned or explicitly configured ORAS capability
 	// state. Only inventory requests receive the validation marker; the actual
 	// referrer Resolve/Fetch operations below retain the original context.
-	inventoryCtx := context.WithValue(ctx, inventoryValidationKey{}, inventoryValidationOptions{subject: subject, maxBytes: repo.MaxMetadataBytes})
+	validation := &inventoryValidation{subject: subject, maxBytes: repo.MaxMetadataBytes}
+	inventoryCtx := context.WithValue(ctx, inventoryValidationKey{}, validation)
 	result := []v1.Descriptor{}
 	seen := map[string]v1.Descriptor{}
-	err := repo.Referrers(inventoryCtx, subject, "", func(refs []v1.Descriptor) error {
+	var callbackErr error
+	err := repo.Referrers(inventoryCtx, subject, "", func(refs []v1.Descriptor) (err error) {
+		defer func() { callbackErr = err }()
 		for _, advertised := range refs {
 			// Capture needs to classify each candidate's actual artifact type.
 			// Bound that read before buffering an advertised envelope, including
@@ -236,6 +239,11 @@ func listPinnedReferrers(ctx context.Context, repo *registryRepository, subject 
 		}
 		return nil
 	})
+	// An interrupted native inventory is unusable. Preserve validated earlier
+	// entries for individual referrer validation errors, as documented.
+	if err != nil && validation.nativePage && callbackErr == nil {
+		return nil, err
+	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Digest.String() < result[j].Digest.String() })
 	return result, err
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
@@ -20,7 +21,11 @@ import (
 )
 
 func TestCreateNestedDeliveryUsesCapturedInventoryWithoutOpaqueReads(t *testing.T) {
-	registry, repository, service := testRegistry(t)
+	const repository = "registry.example/test/artifacts"
+	registry := &readRegistry{
+		store: &testStore{metadataStore: newMetadataStore(), descriptors: map[string]v1.Descriptor{}},
+		tags:  map[string]v1.Descriptor{}, headTags: map[string]int{},
+	}
 	configDescriptor := put(t, registry.store, "application/example.config", []byte("application config"))
 	layer := put(t, registry.store, "application/example.payload", []byte("application payload"))
 	manifestBytes, err := json.Marshal(v1.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: v1.MediaTypeImageManifest, Config: configDescriptor, Layers: []v1.Descriptor{layer}})
@@ -29,6 +34,19 @@ func TestCreateNestedDeliveryUsesCapturedInventoryWithoutOpaqueReads(t *testing.
 	}
 	artifact := put(t, registry.store, v1.MediaTypeImageManifest, manifestBytes)
 	registry.tags["stable"] = artifact
+	opaqueReads := 0
+	service, err := NewService(Options{HTTPClient: &http.Client{Transport: deliveryRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if request.Method == http.MethodGet {
+			_, reference, _ := strings.Cut(request.URL.Path, "/blobs/")
+			if reference == configDescriptor.Digest.String() || reference == layer.Digest.String() {
+				opaqueReads++
+			}
+		}
+		return recordRegistryResponse(registry, request), nil
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, capture, err := service.capture(ctx, config.Recipe{Include: []config.Selection{{Ref: repository + ":stable", Referrers: policy("none"), Dependencies: config.Selection{}.Dependencies}}})
 	if err != nil {
 		t.Fatal(err)
@@ -38,31 +56,6 @@ func TestCreateNestedDeliveryUsesCapturedInventoryWithoutOpaqueReads(t *testing.
 		t.Fatal(err)
 	}
 	registry.tags["inner"] = inner.Descriptor
-	var manifest v1.Manifest
-	raw, err := content.FetchAll(ctx, registry.store, artifact)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	opaque := map[string]bool{}
-	for _, descriptor := range append([]v1.Descriptor{manifest.Config}, manifest.Layers...) {
-		opaque[descriptor.Digest.String()] = true
-	}
-	opaqueReads := 0
-	service, err = NewService(Options{PlainHTTPRegistries: []string{strings.Split(repository, "/")[0]}, HTTPClient: &http.Client{Transport: deliveryRoundTripper(func(request *http.Request) (*http.Response, error) {
-		if request.Method == http.MethodGet {
-			_, reference, _ := strings.Cut(request.URL.Path, "/blobs/")
-			if opaque[reference] {
-				opaqueReads++
-			}
-		}
-		return http.DefaultTransport.RoundTrip(request)
-	})}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	selection := config.Selection{Ref: repository + ":inner", Referrers: policy("none")}
 	created, err := service.Create(ctx, config.Recipe{Include: []config.Selection{selection}}, repository+":outer", CreateOptions{DryRun: true, ExportDelivery: true})
 	if err != nil {
@@ -74,19 +67,27 @@ func TestCreateNestedDeliveryUsesCapturedInventoryWithoutOpaqueReads(t *testing.
 	// Interpreted Bale metadata may be fetched. Application config/layers must
 	// remain HEAD-checked pinned sources, even inside an existing bundle.
 	for _, entry := range created.Delivery.Artifacts {
-		for _, opaque := range append([]v1.Descriptor{manifest.Config}, manifest.Layers...) {
+		for _, opaque := range []v1.Descriptor{configDescriptor, layer} {
 			if entry.Ref == repository+"@"+opaque.Digest.String() {
 				t.Fatalf("opaque payload exported as artifact: %+v", entry)
 			}
 		}
 	}
-	if opaqueReads != 0 {
-		t.Fatalf("export downloaded application payloads %d times", opaqueReads)
-	}
 	without, err := service.Create(ctx, config.Recipe{Include: []config.Selection{selection}}, repository+":outer", CreateOptions{DryRun: true})
 	if err != nil || without.Descriptor.Digest != created.Descriptor.Digest || !reflect.DeepEqual(without.Metadata, created.Metadata) {
 		t.Fatalf("delivery export changed bundle: %+v %v", without, err)
 	}
+	if opaqueReads != 0 {
+		t.Fatalf("capture downloaded application payloads %d times", opaqueReads)
+	}
+}
+
+func recordRegistryResponse(registry *readRegistry, request *http.Request) *http.Response {
+	recorder := httptest.NewRecorder()
+	registry.serve(recorder, request)
+	response := recorder.Result()
+	response.Request = request
+	return response
 }
 
 type deliveryRoundTripper func(*http.Request) (*http.Response, error)

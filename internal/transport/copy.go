@@ -20,9 +20,13 @@ import (
 // Registry existence alone is not evidence of a complete graph.
 func copyGraph(ctx context.Context, src content.Fetcher, dst content.Storage, root v1.Descriptor, stats *Stats, mountSource map[digest.Digest]string) error {
 	blobs, registryDestination := registryBlobs(dst)
+	sizes := map[digest.Digest]int64{}
 	seen := map[string]bool{}
 	var walk func(v1.Descriptor, bool) error
 	walk = func(d v1.Descriptor, isEnvelope bool) error {
+		if err := recordGraphSize(sizes, d); err != nil {
+			return err
+		}
 		key := visitKey(d, isEnvelope)
 		if seen[key] {
 			return nil
@@ -182,9 +186,13 @@ func registerEnvelopeLayerBlob(ctx context.Context, src content.Fetcher, dst con
 // availability without downloading reused payloads. Full offline verification
 // reads payload bytes in openLayout and Pull.
 func verifyRemoteClosure(ctx context.Context, repo content.ReadOnlyStorage, root v1.Descriptor) error {
+	sizes := map[digest.Digest]int64{}
 	seen := map[string]bool{}
 	var walk func(v1.Descriptor, bool) error
 	walk = func(d v1.Descriptor, isEnvelope bool) error {
+		if err := recordGraphSize(sizes, d); err != nil {
+			return err
+		}
 		key := visitKey(d, isEnvelope)
 		if seen[key] {
 			return nil
@@ -248,6 +256,14 @@ func remoteBlobExists(ctx context.Context, repo any, expected v1.Descriptor) (bo
 		return false, fmt.Errorf("%w: blob descriptor digest/size mismatch for %s: expected size %d, registry reports %s size %d", ErrIntegrity, expected.Digest, expected.Size, actual.Digest, actual.Size)
 	}
 	return true, nil
+}
+
+func recordGraphSize(sizes map[digest.Digest]int64, d v1.Descriptor) error {
+	if size, ok := sizes[d.Digest]; ok && size != d.Size {
+		return fmt.Errorf("%w: conflicting size for %s", ErrIntegrity, d.Digest)
+	}
+	sizes[d.Digest] = d.Size
+	return nil
 }
 
 func visitKey(d v1.Descriptor, isEnvelope bool) string {

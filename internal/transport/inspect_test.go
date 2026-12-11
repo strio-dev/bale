@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	specs "github.com/opencontainers/image-spec/specs-go"
+	"fmt"
 	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	digest "github.com/opencontainers/go-digest"
+	specs "github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/strio-dev/bale/internal/bundle"
 	"github.com/strio-dev/bale/internal/config"
@@ -166,7 +171,7 @@ func (s *countingInspectStore) Fetch(ctx context.Context, d v1.Descriptor) (io.R
 }
 
 func TestInspectNestedOriginsRequireNestedReachability(t *testing.T) {
-	store := memory.New()
+	store := &testStore{metadataStore: newMetadataStore(), descriptors: map[string]v1.Descriptor{}}
 	member := object(t, store, "inner member")
 	outsider := object(t, store, "outer-only member")
 	inner := snapshotFor(t, store, []string{"example.test/member"}, []v1.Descriptor{member})
@@ -228,5 +233,47 @@ func TestInspectNestedOriginsRequireNestedReachability(t *testing.T) {
 	}
 	if _, err := service.inspectRoot(ctx, Root{Descriptor: outer.Descriptor, Store: store}, bundle.InspectSnapshotGraph); !errors.Is(err, ErrIntegrity) {
 		t.Fatalf("metadata-only inspection let nested origin escape scope: %v", err)
+	}
+
+	const repo = "registry.example/bundles"
+	registry := &readRegistry{store: store, tags: map[string]v1.Descriptor{"inner": invalidInner, "outsider": outsider, "outer": outer.Descriptor}, headTags: map[string]int{}}
+	writes := 0
+	service, err = NewService(Options{HTTPClient: &http.Client{Transport: deliveryRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodHead && req.Method != http.MethodGet {
+			writes++
+			return nil, fmt.Errorf("unexpected registry write %s %s", req.Method, req.URL.Path)
+		}
+		return recordRegistryResponse(registry, req), nil
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	layout := filepath.Join(t.TempDir(), "locked")
+	want := "origin " + outsider.Digest.String() + " is not reachable"
+	if result, err := service.Pull(ctx, repo+":outer", layout, PullLocked); err == nil || !strings.Contains(err.Error(), want) || result.LayoutPath != "" {
+		t.Fatalf("locked pull returned result=%+v err=%v", result, err)
+	}
+	if _, err := os.Stat(layout); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed pull left a layout: %v", err)
+	}
+
+	recipe := config.Recipe{Include: []config.Selection{
+		{Ref: repo + ":inner", Referrers: policy("none"), Dependencies: dependency.Policy{Follow: "none"}},
+		{Ref: repo + ":outsider", Referrers: policy("none"), Dependencies: dependency.Policy{Follow: "none"}},
+	}}
+	for _, dryRun := range []bool{false, true} {
+		for _, export := range []bool{false, true} {
+			t.Run(fmt.Sprintf("dry-run=%t/export=%t", dryRun, export), func(t *testing.T) {
+				writes = 0
+				result, err := service.Create(ctx, recipe, repo+":complete", CreateOptions{DryRun: dryRun, ExportDelivery: export})
+				if err == nil || !strings.Contains(err.Error(), want) || result.Published || result.Delivery != nil {
+					t.Fatalf("registry create returned published=%t delivery=%v err=%v", result.Published, result.Delivery, err)
+				}
+				if writes != 0 {
+					t.Fatalf("invalid capture attempted %d registry writes", writes)
+				}
+			})
+		}
 	}
 }

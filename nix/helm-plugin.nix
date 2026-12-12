@@ -39,7 +39,7 @@ in
   };
   passthru.testSource = testSource;
   overrideModAttrs = _: _: { src = testSource; };
-  vendorHash = "sha256-IB9t0wiBwEAXNpcmaZYMrUVL24I9GDqNYTvlFf8Y+Pw=";
+  vendorHash = "sha256-e+7OTFMmDNRlxBF7u1e4nk0oU7+x1u2L09X6dwowca4=";
   modPostBuild = ''
     patch --batch --fuzz=0 -d vendor/helm.sh/helm/v4 -p1 < ${./patches/helm-offline.patch}
   '';
